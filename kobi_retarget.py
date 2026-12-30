@@ -1,323 +1,737 @@
-"""Kimodo(SOMA) 모션 npz -> 코비 20축 MuJoCo qpos 변환 + 관절이 얼마나 잘리는지 측정.
+"""Kimodo SOMA 모션을 KOBI 20축의 MuJoCo 자세로 변환한다.
 
-사용 예:
-    python kobi_retarget.py --kobi /path/to/kobi-robot --out result motion1.npz motion2.npz
+    python kobi_retarget.py --kobi kobi-robot --out result motions/walk.npz
 
-입력 : Kimodo가 저장한 npz (30관절 또는 77관절, posed_joints / global_rot_mats 필요)
-출력 : result/<이름>_qpos.npz  (qpos [프레임, 27], fps, joint_names)
-       result/report.json      (관절별 측정값)
-필요 : numpy, scipy, mujoco  (foot_lock.py를 같은 폴더에 둘 것)
+변환 순서는 process(), 실행 옵션과 파일 저장은 main()에서 확인할 수 있다.
+입력 NPZ에는 posed_joints, global_rot_mats, foot_contacts가 필요하다.
+출력은 모션별 *_qpos.npz와 전체 모션의 측정값을 담은 report.json이다.
+
+T는 프레임 수다. 위치 P는 m, 전역 회전 R은 3×3 행렬, 관절각 q는 rad로 표현한다.
 """
-import argparse, json, sys, time
+
+import argparse
+import json
+import sys
+import time
+from itertools import product
 from pathlib import Path
+from types import ModuleType
+from typing import NamedTuple
+
 import numpy as np
 from scipy.optimize import least_squares
-from foot_lock import LEG, lock_feet, limit_speed
 from scipy.spatial.transform import Rotation as Rot
 
-# ---------------------------------------------------------------- 입력 쪽 (SOMA)
-IDX30 = dict(Hips=0, Chest=3, Head=6, LeftArm=11, LeftForeArm=12, LeftHand=13, RightArm=17, RightForeArm=18, RightHand=19,
-             LeftLeg=22, LeftShin=23, LeftFoot=24, LeftToeBase=25, RightLeg=26, RightShin=27, RightFoot=28, RightToeBase=29)
-IDX77 = dict(Hips=0, Chest=3, Head=6, LeftArm=12, LeftForeArm=13, LeftHand=14, RightArm=40, RightForeArm=41, RightHand=42,
-             LeftLeg=67, LeftShin=68, LeftFoot=69, LeftToeBase=70, RightLeg=72, RightShin=73, RightFoot=74, RightToeBase=75)
-# Kimodo(y 위, z 앞, x 왼쪽) -> MuJoCo(z 위, x 앞, y 왼쪽)
-M = np.array([[0., 0, 1], [1, 0, 0], [0, 1, 0]])
-REST_ANKLE_H, REST_TOE_H = 0.0806, 0.0302   # 발이 바닥에 닿았을 때 발목/발끝 관절 높이(m). Kimodo 예제 모션에서 잰 값
-REST_TORSO = np.array([-0.0752, 0.0, 0.9972])  # T자 자세에서 엉덩이 중심 -> 어깨 중심 방향(MuJoCo 좌표). 원래 뒤로 4.3도 기울어 있음
-HUMAN_LEG = 0.432 + 0.423                    # SOMA 허벅지 + 정강이(m)
+from foot_lock import LEG, limit_speed, lock_feet, normalize_contacts
+
+
+# 1. SOMA 관절과 좌표계 -------------------------------------------------------
+
+# 같은 신체 부위라도 30관절 모델과 77관절 모델에서 배열 인덱스가 다르다.
+IDX30 = dict(
+    Hips=0, Chest=3, Head=6,
+    LeftArm=11, LeftForeArm=12, LeftHand=13,
+    RightArm=17, RightForeArm=18, RightHand=19,
+    LeftLeg=22, LeftShin=23, LeftFoot=24, LeftToeBase=25,
+    RightLeg=26, RightShin=27, RightFoot=28, RightToeBase=29,
+)
+IDX77 = dict(
+    Hips=0, Chest=3, Head=6,
+    LeftArm=12, LeftForeArm=13, LeftHand=14,
+    RightArm=40, RightForeArm=41, RightHand=42,
+    LeftLeg=67, LeftShin=68, LeftFoot=69, LeftToeBase=70,
+    RightLeg=72, RightShin=73, RightFoot=74, RightToeBase=75,
+)
+
+# Kimodo (왼쪽, 위, 앞) → MuJoCo (앞, 왼쪽, 위)
+M = np.array([
+    [0.0, 0, 1],
+    [1, 0, 0],
+    [0, 1, 0],
+])
 SIDES = ("left", "right")
+
+# Kimodo 예제에서 측정한 접지 시 관절 높이와 T자 자세의 골반 → 어깨 방향.
+REST_ANKLE_H = 0.0806
+REST_TOE_H = 0.0302
+REST_TORSO = np.array([-0.0752, 0.0, 0.9972])  # 뒤로 약 4.3° 기울어짐
+HUMAN_LEG = 0.432 + 0.423  # 허벅지 + 정강이 (m)
+KOBI_LEG = 0.068 + 0.092
 
 
 def load_motion(path):
-    """npz를 읽어 관절 이름별 위치 P[이름] (T,3), 전역 회전 R[이름] (T,3,3)을 MuJoCo 좌표로 돌려준다."""
-    d = np.load(path)
-    pos, rot = np.asarray(d["posed_joints"], float), np.asarray(d["global_rot_mats"], float)
-    if pos.ndim == 4:                         # 배치 차원이 있으면 첫 샘플만 사용
+    """관절별 위치 P[name] (T, 3)와 전역 회전 R[name] (T, 3, 3)을 반환한다."""
+    with np.load(path) as motion:
+        pos = np.asarray(motion["posed_joints"], float)
+        rot = np.asarray(motion["global_rot_mats"], float)
+
+    if pos.ndim == 4:  # 배치가 있으면 첫 번째 모션만 사용한다.
         pos, rot = pos[0], rot[0]
-    idx = {30: IDX30, 77: IDX77}.get(pos.shape[1])
-    if idx is None:
-        raise ValueError(f"{path}: SOMA 30/77관절 모션이 아닙니다 (관절 {pos.shape[1]}개)")
-    P = {n: pos[:, i] @ M.T for n, i in idx.items()}
-    R = {n: M @ rot[:, i] @ M.T for n, i in idx.items()}
+
+    joint_count = pos.shape[1]
+    indices = {30: IDX30, 77: IDX77}.get(joint_count)
+    if indices is None:
+        raise ValueError(f"{path}: SOMA 30/77관절 모션이 아닙니다 (관절 {joint_count}개)")
+
+    # 위치는 행벡터로 저장되어 있다. 회전은 입력과 출력 양쪽의 좌표계를 바꾼다.
+    P = {name: pos[:, i] @ M.T for name, i in indices.items()}
+    R = {name: M @ rot[:, i] @ M.T for name, i in indices.items()}
     return P, R
 
 
-# ---------------------------------------------------------------- 각도 계산 도우미
-T_ = lambda A: np.swapaxes(A, -1, -2)
-wrap = lambda a: (a + np.pi) % (2 * np.pi) - np.pi
+def _load_contacts(path, frames=None):
+    """발 고정과 미끄러짐 측정에 사용할 양발의 접촉 신호를 읽는다."""
+    with np.load(path) as motion:
+        contacts = motion["foot_contacts"]
+    if contacts.ndim == 3:  # load_motion과 같은 첫 번째 모션을 사용한다.
+        contacts = contacts[0]
+    return normalize_contacts(contacts, frames)
+
+
+# 2. 회전과 방향 벡터 ---------------------------------------------------------
+
+def T_(A):
+    """프레임 축은 유지하고 각 행렬을 전치한다. 회전행렬에서는 역회전이다."""
+    return np.swapaxes(A, -1, -2)
+
+
+def wrap(a):
+    """각도를 [-π, π) 범위로 옮긴다."""
+    return (a + np.pi) % (2 * np.pi) - np.pi
 
 
 def euler(R, seq):
-    """대문자 = 몸체 고정 축 순서. 'ZXY'면 R = Rz(a) Rx(b) Ry(c)."""
+    """회전행렬을 축 순서에 맞춰 각도(rad)로 분해한다. 'ZXY'는 Rz @ Rx @ Ry다."""
     return Rot.from_matrix(R).as_euler(seq)
 
 
-def angle_between(a, b):
-    a = a / np.linalg.norm(a, axis=-1, keepdims=True); b = b / np.linalg.norm(b, axis=-1, keepdims=True)
-    return np.degrees(np.arccos(np.clip((a * b).sum(-1), -1, 1)))
+def _unit_vector(v):
+    return v / np.linalg.norm(v, axis=-1, keepdims=True)
 
+
+def angle_between(a, b):
+    """두 방향 벡터가 이루는 각도(°)를 구한다."""
+    cosine = (_unit_vector(a) * _unit_vector(b)).sum(axis=-1)
+    # 반올림으로 내적이 ±1을 조금 넘으면 arccos가 NaN을 반환한다.
+    return np.degrees(np.arccos(np.clip(cosine, -1, 1)))
+
+
+# 3. 몸통, 다리, 목의 목표 자세 ----------------------------------------------
 
 def root_rotation(R, P, mode):
-    """로봇은 허리가 없어 골반과 몸통이 한 덩어리다. 그 한 덩어리를 사람의 어디에 맞출지 고른다."""
-    if mode == "torso":                       # 골반 방향을 유지하면서, 엉덩이 -> 어깨 선이 사람과 같은 기울기가 되게 돌린다
-        now = R["Hips"] @ REST_TORSO
-        want = (P["LeftArm"] + P["RightArm"] - P["LeftLeg"] - P["RightLeg"]) / 2
-        want = want / np.linalg.norm(want, axis=1, keepdims=True)
-        ax = np.cross(now, want); sn = np.linalg.norm(ax, axis=1, keepdims=True)
-        ang = np.arctan2(sn, (now * want).sum(1, keepdims=True))
-        return Rot.from_rotvec(ax / np.maximum(sn, 1e-9) * ang).as_matrix() @ R["Hips"]
+    """허리가 고정된 KOBI의 골반과 몸통에 공통으로 적용할 회전을 구한다."""
     if mode == "hips":
         return R["Hips"]
     if mode == "chest":
         return R["Chest"]
-    rel = Rot.from_matrix(T_(R["Hips"]) @ R["Chest"]).as_rotvec() * 0.5      # half: 골반과 가슴의 중간
-    return R["Hips"] @ Rot.from_rotvec(rel).as_matrix()
+
+    if mode == "torso":
+        # 골반을 따라간 기준 자세에서 실제 골반 중심 → 어깨 중심 방향으로 기울인다.
+        current = R["Hips"] @ REST_TORSO
+        torso = (P["LeftArm"] + P["RightArm"] - P["LeftLeg"] - P["RightLeg"]) / 2
+        target = _unit_vector(torso)
+
+        # 외적으로 회전축을, 외적의 크기와 내적으로 회전각을 구한다.
+        axis = np.cross(current, target)
+        axis_length = np.linalg.norm(axis, axis=1, keepdims=True)
+        dot = (current * target).sum(axis=1, keepdims=True)
+        angle = np.arctan2(axis_length, dot)
+        unit_axis = axis / np.maximum(axis_length, 1e-9)
+        correction = Rot.from_rotvec(unit_axis * angle).as_matrix()
+        return correction @ R["Hips"]
+
+    # half 모드는 골반에서 가슴까지의 상대 회전을 절반만 적용한다.
+    relative = Rot.from_matrix(T_(R["Hips"]) @ R["Chest"])
+    half_rotation = Rot.from_rotvec(relative.as_rotvec() * 0.5)
+    return R["Hips"] @ half_rotation.as_matrix()
 
 
-# ---------------------------------------------------------------- 사람이 요구하는 각도(자르기 전)
 def leg_demand(R, Rroot, side):
-    S = "Left" if side == "left" else "Right"; m = 1.0 if side == "left" else -1.0
-    yaw, roll, pitch = euler(T_(Rroot) @ R[S + "Leg"], "ZXY").T              # 로봇 엉덩이 순서: yaw -> roll -> pitch
-    shin = (T_(R[S + "Leg"]) @ R[S + "Shin"])[..., 2] * -1                   # 허벅지에서 본 정강이 방향
-    knee = np.arctan2(-shin[:, 0], -shin[:, 2])
-    ap, ar, _ = euler(T_(R[S + "Shin"]) @ R[S + "Foot"], "YXZ").T
-    return dict(hip_yaw=m * yaw, hip_roll=m * roll, hip_pitch=pitch, knee=knee, ankle_pitch=ap, ankle_roll=m * ar)
+    """관절 범위를 적용하기 전 한쪽 다리의 목표 각도 6개를 구한다."""
+    prefix = "Left" if side == "left" else "Right"
+    sign = 1.0 if side == "left" else -1.0  # 오른쪽 yaw, roll 축은 왼쪽과 반대
+    thigh = R[prefix + "Leg"]
+    shin = R[prefix + "Shin"]
+    foot = R[prefix + "Foot"]
+
+    # 부모 기준 상대 회전 = 부모 전역 회전의 전치 @ 자식 전역 회전
+    hip_rotation = T_(Rroot) @ thigh
+    yaw, roll, pitch = euler(hip_rotation, "ZXY").T
+
+    # 허벅지 좌표계에서 정강이의 아래쪽(-Z) 방향을 XZ 평면에 투영한다.
+    shin_direction = -(T_(thigh) @ shin)[..., 2]
+    knee = np.arctan2(-shin_direction[:, 0], -shin_direction[:, 2])
+
+    ankle_rotation = T_(shin) @ foot
+    ankle_pitch, ankle_roll, _ = euler(ankle_rotation, "YXZ").T
+    return dict(
+        hip_yaw=sign * yaw,
+        hip_roll=sign * roll,
+        hip_pitch=pitch,
+        knee=knee,
+        ankle_pitch=ankle_pitch,
+        ankle_roll=sign * ankle_roll,
+    )
 
 
 def neck_demand(R, Rroot):
-    """로봇 몸통에서 본 머리 방향. 로봇 몸통 기준이라 얼굴이 향하는 곳이 사람과 같아진다."""
+    """목에 roll 모터가 없으므로 해당 각도는 보고서에만 사용한다."""
     yaw, pitch, roll = euler(T_(Rroot) @ R["Head"], "ZYX").T
     return dict(neck_yaw=yaw, neck_pitch=pitch, _lost_roll=roll)
 
 
+# 4. 팔의 방향과 역기구학 -----------------------------------------------------
+
 def arm_targets(P, Rroot, side):
-    """로봇 몸통에서 본 위팔/아래팔 방향."""
-    S = "Left" if side == "left" else "Right"; C = T_(Rroot)
-    u = P[S + "ForeArm"] - P[S + "Arm"]; f = P[S + "Hand"] - P[S + "ForeArm"]
-    n = lambda v: np.einsum("tij,tj->ti", C, v / np.linalg.norm(v, axis=1, keepdims=True))
-    return n(u), n(f)
+    """사람의 위팔과 아래팔 방향을 KOBI 몸통 좌표계의 단위벡터로 표현한다."""
+    prefix = "Left" if side == "left" else "Right"
+    upper_arm = P[prefix + "ForeArm"] - P[prefix + "Arm"]
+    forearm = P[prefix + "Hand"] - P[prefix + "ForeArm"]
+    world_to_root = T_(Rroot)
+
+    def in_root_frame(vector):
+        # 각 프레임의 3×3 행렬과 그 프레임의 3차원 벡터를 곱한다.
+        return np.einsum("tij,tj->ti", world_to_root, _unit_vector(vector))
+
+    return in_root_frame(upper_arm), in_root_frame(forearm)
 
 
 def arm_dirs(p, r, e, m):
-    """코비 팔 관절각 -> 위팔/아래팔 방향."""
-    sp, cp, sr, cr, se, ce = np.sin(p), np.cos(p), np.sin(r), np.cos(r), np.sin(e), np.cos(e)
-    u = np.stack([-sp * cr, m * sr, -cp * cr], -1)
-    # R = Ry(p) Rx(m r) Ry(e), 방향 = R (0,0,-1)
-    x, y, z = -se, m * sr * ce, -cr * ce
-    return u, np.stack([cp * x + sp * z, y, -sp * x + cp * z], -1)
+    """어깨 pitch(p), roll(r), 팔꿈치(e)와 좌우 부호(m)로 팔의 방향을 계산한다."""
+    sin_p, cos_p = np.sin(p), np.cos(p)
+    sin_r, cos_r = np.sin(r), np.cos(r)
+    sin_e, cos_e = np.sin(e), np.cos(e)
+
+    # 기준 방향 (0, 0, -1)에 위팔은 Ry(p) Rx(m*r), 아래팔은 Ry(p) Rx(m*r) Ry(e)를 적용한다.
+    upper_arm = np.stack([-sin_p * cos_r, m * sin_r, -cos_p * cos_r], axis=-1)
+    x, y, z = -sin_e, m * sin_r * cos_e, -cos_r * cos_e
+    forearm = np.stack([cos_p * x + sin_p * z, y, -sin_p * x + cos_p * z], axis=-1)
+    return upper_arm, forearm
 
 
 def fit_arm(u, f, side, lim, tick):
-    """범위 안에서 위팔/아래팔 방향이 사람과 가장 비슷한 (어깨 앞뒤, 어깨 옆, 팔꿈치)를 프레임마다 찾는다."""
-    m = 1.0 if side == "left" else -1.0
-    lo, hi = np.array(lim).T
-    g = [np.linspace(a, b, k) for a, b, k in zip(lo, hi, (15, 11, 8))]
-    G = np.stack(np.meshgrid(*g, indexing="ij"), -1).reshape(-1, 3)
-    gu, gf = arm_dirs(*G.T, m)
-    out = np.zeros((len(u), 3)); prev = None
+    """위팔(u)과 아래팔(f) 방향을 따라가면서 이전 자세와 가까운 관절각을 찾는다."""
+    sign = 1.0 if side == "left" else -1.0
+    lower, upper = np.array(lim).T
+
+    # 1. 허용 범위에서 어깨 pitch, 어깨 roll, 팔꿈치 각도 후보를 미리 만든다.
+    samples = [np.linspace(a, b, n) for a, b, n in zip(lower, upper, (15, 11, 8))]
+    grid = np.stack(np.meshgrid(*samples, indexing="ij"), axis=-1).reshape(-1, 3)
+    grid_upper, grid_forearm = arm_dirs(*grid.T, sign)
+
+    angles = np.zeros((len(u), 3))
+    previous = None
     for t in range(len(u)):
-        cost = ((gu - u[t]) ** 2).sum(1) + 0.5 * ((gf - f[t]) ** 2).sum(1)
-        if prev is not None:
-            cost = cost + 0.05 * ((G - prev) ** 2).sum(1)
-        x0 = G[cost.argmin()]
-        def res(q):
-            a, b = arm_dirs(*q, m)
-            r = [a - u[t], 0.707 * (b - f[t])]
-            r.append(0.22 * (q - prev) if prev is not None else np.zeros(3))  # 앞 프레임과 이어지게(부드럽게)
-            return np.concatenate(r)
-        starts = [x0] if prev is None else [x0, prev]
-        best = min((least_squares(res, np.clip(s, lo + 1e-6, hi - 1e-6), bounds=(lo, hi), max_nfev=15) for s in starts), key=lambda s: s.cost)
-        out[t] = prev = best.x
+        # 2. 위팔 방향에 더 큰 가중치를 두고 가장 가까운 후보를 찾는다.
+        cost = ((grid_upper - u[t]) ** 2).sum(axis=1)
+        cost += 0.5 * ((grid_forearm - f[t]) ** 2).sum(axis=1)
+        if previous is not None:
+            cost += 0.05 * ((grid - previous) ** 2).sum(axis=1)
+        initial = grid[cost.argmin()]
+
+        # 3. 격자 후보와 직전 자세에서 각각 최적화한 뒤 오차가 작은 해를 고른다.
+        def residual(q):
+            upper_arm, forearm = arm_dirs(*q, sign)
+            change = 0.22 * (q - previous) if previous is not None else np.zeros(3)
+            return np.concatenate([upper_arm - u[t], 0.707 * (forearm - f[t]), change])
+
+        starts = [initial] if previous is None else [initial, previous]
+        solutions = []
+        for start in starts:
+            start = np.clip(start, lower + 1e-6, upper - 1e-6)
+            solution = least_squares(residual, start, bounds=(lower, upper), max_nfev=15)
+            solutions.append(solution)
+
+        previous = min(solutions, key=lambda result: result.cost).x
+        angles[t] = previous
         tick()
-    return out
+
+    return angles
 
 
-# ---------------------------------------------------------------- 외피 충돌 규칙
-def apply_shell_rules(q, limits, scl, arm_head, leg_rule="roll"):
-    """관절 이름 -> 각도(rad) 배열 q를 외피 규칙 A~F 안으로 밀어 넣는다.
+# 5. 여러 관절이 함께 움직일 때의 외피 제약 -----------------------------------
 
-    규칙 A(엉덩이 옆 >= max(0, -비틀기, 1.6 x 비틀기))를 맞추는 방법:
-      roll : 다리 벌림을 사람에 맞추고 비틀기(발끝 방향)를 줄인다
-      yaw  : 비틀기를 사람에 맞추고 다리를 더 벌린다 (저장소의 clip_leg_targets 방식)
-    """
-    D, r = np.degrees, np.radians
-    if leg_rule == "roll":
-        for s in SIDES:
-            ro = np.maximum(q[f"{s}_hip_roll_joint"], 0.0)
-            q[f"{s}_hip_roll_joint"] = ro
-            q[f"{s}_hip_yaw_joint"] = np.clip(q[f"{s}_hip_yaw_joint"], -ro, ro / limits["A_between_legs"]["toe_out_factor"])
-    for s in SIDES:                                                           # A, B, C: 다리
-        q[f"{s}_knee_joint"] = np.maximum(q[f"{s}_knee_joint"], 0.0)
-        k = [f"{s}_{n}_joint" for n in ("hip_yaw", "hip_roll", "knee", "ankle_pitch")]
-        y, ro, a = scl.clip_leg_targets(*[D(q[n]) for n in k], np.zeros_like(q[k[0]]), limits, np)
-        q[k[0]], q[k[1]], q[k[3]] = r(y), r(ro), r(a)
-    ny, npi = D(q["neck_yaw_joint"]), D(q["neck_pitch_joint"])                 # E: 목
-    npi = np.clip(npi, -14.0, np.where(np.abs(ny) < 44.99, 11.25, 7.0))
-    rule = limits["F_arm_head"]; rest = limits["rest_pose_deg"]["shoulder_roll"]
-    for t in range(len(ny)):                                                  # F: 팔과 머리
+def _clip_leg_deg(q, side, limits, scl):
+    """외피 규칙 A~C에 맞춘 고관절 yaw, roll과 발목 pitch를 도 단위로 반환한다."""
+    return scl.clip_leg_targets(
+        np.degrees(q[f"{side}_hip_yaw_joint"]),
+        np.degrees(q[f"{side}_hip_roll_joint"]),
+        np.degrees(q[f"{side}_knee_joint"]),
+        np.degrees(q[f"{side}_ankle_pitch_joint"]),
+        np.zeros_like(q[f"{side}_hip_yaw_joint"]),  # 고정된 허리
+        limits,
+        np,
+    )
+
+
+def _avoid_head_collision(q, limits, arm_head):
+    """규칙 E와 F를 적용한다. 팔 동작을 살리기 위해 먼저 고개를 비킨다."""
+    yaw = np.degrees(q["neck_yaw_joint"])
+    pitch = np.degrees(q["neck_pitch_joint"])
+    max_pitch = np.where(np.abs(yaw) < 44.99, 11.25, 7.0)
+    pitch = np.clip(pitch, -14.0, max_pitch)
+
+    rule = limits["F_arm_head"]
+    rest = limits["rest_pose_deg"]["shoulder_roll"]
+    for t in range(len(yaw)):
         for _ in range(60):
-            bad = False
-            for s in SIDES:
-                cap = arm_head.roll_cap_deg(rule, D(q[f"{s}_shoulder_pitch_joint"][t]), ny[t] * rule["neck_yaw_sign"][s], npi[t])
-                off = D(q[f"{s}_shoulder_roll_joint"][t]) - rest
-                if cap < 0 or (off > cap and npi[t] > -5):
-                    bad = True                                                # 팔 동작을 살리려고 고개를 먼저 비킨다
-                elif off > cap:
-                    q[f"{s}_shoulder_roll_joint"][t] = r(rest + cap)
-            if not bad:
+            move_head = False
+            for side in SIDES:
+                roll_key = f"{side}_shoulder_roll_joint"
+                cap = arm_head.roll_cap_deg(
+                    rule,
+                    np.degrees(q[f"{side}_shoulder_pitch_joint"][t]),
+                    yaw[t] * rule["neck_yaw_sign"][side],
+                    pitch[t],
+                )
+                offset = np.degrees(q[roll_key][t]) - rest
+                if cap < 0 or (offset > cap and pitch[t] > -5):
+                    move_head = True
+                elif offset > cap:
+                    q[roll_key][t] = np.radians(rest + cap)
+
+            if not move_head:
                 break
-            if npi[t] > -5: npi[t] -= 1.0
-            else: ny[t] *= 0.9
-    q["neck_yaw_joint"], q["neck_pitch_joint"] = r(ny), r(npi)
-    for s in SIDES:                                                           # D: 팔을 내린 자세의 바깥 상자
-        q[f"{s}_shoulder_roll_joint"] = np.maximum(q[f"{s}_shoulder_roll_joint"], r(rest))
-        q[f"{s}_shoulder_pitch_joint"] = np.minimum(q[f"{s}_shoulder_pitch_joint"], r(3.5))
+            if pitch[t] > -5:
+                pitch[t] -= 1.0
+            else:
+                yaw[t] *= 0.9
+
+    q["neck_yaw_joint"] = np.radians(yaw)
+    q["neck_pitch_joint"] = np.radians(pitch)
+
+
+def apply_shell_rules(q, limits, scl, arm_head, leg_rule="roll"):
+    """외피 규칙 A~F에 맞게 관절각 딕셔너리 q를 직접 수정한다.
+
+    roll 모드는 다리 벌림을 유지하며 비틀기를 줄인다.
+    yaw 모드는 비틀기를 우선하고 clip_leg_targets에서 다리를 더 벌린다.
+    """
+    for side in SIDES:
+        yaw_key = f"{side}_hip_yaw_joint"
+        roll_key = f"{side}_hip_roll_joint"
+        knee_key = f"{side}_knee_joint"
+
+        if leg_rule == "roll":
+            factor = limits["A_between_legs"]["toe_out_factor"]
+            roll = np.maximum(q[roll_key], 0.0)
+            q[roll_key] = roll
+            q[yaw_key] = np.clip(q[yaw_key], -roll, roll / factor)
+
+        q[knee_key] = np.maximum(q[knee_key], 0.0)
+        yaw, roll, ankle = _clip_leg_deg(q, side, limits, scl)
+        q[yaw_key] = np.radians(yaw)
+        q[roll_key] = np.radians(roll)
+        q[f"{side}_ankle_pitch_joint"] = np.radians(ankle)
+
+    _avoid_head_collision(q, limits, arm_head)
+
+    # 규칙 D 중 팔을 내린 자세의 어깨 범위를 적용한다.
+    rest = np.radians(limits["rest_pose_deg"]["shoulder_roll"])
+    for side in SIDES:
+        roll_key = f"{side}_shoulder_roll_joint"
+        pitch_key = f"{side}_shoulder_pitch_joint"
+        q[roll_key] = np.maximum(q[roll_key], rest)
+        q[pitch_key] = np.minimum(q[pitch_key], np.radians(3.5))
     return q
 
 
-# ---------------------------------------------------------------- 메인
-def process(path, args, env, tick):
-    mj, model, names, lim, scl, checker, arm_head, limits = env
-    P, R = load_motion(path); T = len(P["Hips"])
-    Rroot = root_rotation(R, P, args.root)
-    dem = {}
-    for s in SIDES:
-        for k, v in leg_demand(R, Rroot, s).items(): dem[f"{s}_{k}_joint"] = v
-    nd = neck_demand(R, Rroot); dem["neck_yaw_joint"], dem["neck_pitch_joint"] = nd["neck_yaw"], nd["neck_pitch"]
-    q = {k: np.clip(v, *lim[k]) for k, v in dem.items()}
-    for s in SIDES:
-        ks = [f"{s}_{n}_joint" for n in ("shoulder_pitch", "shoulder_roll", "elbow")]
-        sol = fit_arm(*arm_targets(P, Rroot, s), s, [lim[k] for k in ks], tick)
-        for i, k in enumerate(ks): q[k] = sol[:, i]
-    q = {k: v.copy() for k, v in q.items()}
-    q_range = {k: v.copy() for k, v in q.items()}                             # 관절 범위만 적용한 값
-    before = sum(bool(checker.check_pose({k: float(q[k][t]) for k in names}, limits)) for t in range(T))
-    q = apply_shell_rules(q, limits, scl, arm_head, args.leg_rule)
-    # 발목은 실제로 나온 다리 자세에서 발이 사람 발과 같은 기울기가 되도록 다시 계산
-    data = mj.MjData(model)
-    qpos = np.zeros((T, model.nq))
-    adr = {k: model.jnt_qposadr[model.joint(k).id] for k in names}
-    scale = args.scale or (0.068 + 0.092) / HUMAN_LEG
-    for t in range(T):
-        qpos[t, 3:7] = Rot.from_matrix(Rroot[t]).as_quat()[[3, 0, 1, 2]]
-        for k in names: qpos[t, adr[k]] = q[k][t]
-        data.qpos[:] = qpos[t]; mj.mj_kinematics(model, data)
-        for s in SIDES:
-            S = "Left" if s == "left" else "Right"; m = 1.0 if s == "left" else -1.0
-            Rk = data.xmat[model.body(f"{s}_knee_link").id].reshape(3, 3)
-            ap, ar, _ = euler(Rk.T @ R[S + "Foot"][t], "YXZ")
-            for n, v in (("ankle_pitch", ap), ("ankle_roll", m * ar)):
-                k = f"{s}_{n}_joint"; q[k][t] = np.clip(v, *lim[k])
-    for s in SIDES:
-        k = f"{s}_ankle_pitch_joint"
-        q[k] = np.radians(scl.clip_leg_targets(*[np.degrees(q[f"{s}_{n}_joint"]) for n in ("hip_yaw", "hip_roll", "knee")], np.degrees(q[k]), np.zeros(T), limits, np)[2])
-    # 루트 이동: 수평은 다리 길이 비율로 줄이고, 높이는 더 낮은 발이 바닥에 닿게(점프는 비율만큼 띄움)
-    hip = P["Hips"]; xy = (hip[:, :2] - hip[0, :2]) * scale
-    low = np.min([P[f"{S}Foot"][:, 2] - REST_ANKLE_H for S in ("Left", "Right")] + [P[f"{S}ToeBase"][:, 2] - REST_TOE_H for S in ("Left", "Right")], axis=0)
-    lift = np.maximum(low - args.lift_margin, 0) * scale
-    feet = [i for i in range(model.ngeom) if model.geom_type[i] == mj.mjtGeom.mjGEOM_BOX and "ankle_roll" in model.body(model.geom_bodyid[i]).name]
-    corners = np.array([[a, b, c] for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)], float)
-    if not args.no_foot_lock:                                                 # 디딘 발을 바닥에 고정
-        for t in range(T):                                                    # 먼저 높이만 대충 맞춘 시작 자세
-            for k in names: qpos[t, adr[k]] = q[k][t]
-            qpos[t, :3] = [*xy[t], 0]; data.qpos[:] = qpos[t]; mj.mj_kinematics(model, data)
-            qpos[t, 2] = lift[t] - min((data.geom_xpos[g] + (corners * model.geom_size[g]) @ data.geom_xmat[g].reshape(3, 3).T)[:, 2].min() for g in feet)
-        c = np.load(path)["foot_contacts"]; c = c[0] if c.ndim == 3 else c
-        qpos, turn = lock_feet(mj, model, qpos, c, limits, lim, np.array([vstep(f"{s}_{n}_joint") for s in SIDES for n in LEG]))
-        for k in names: q[k] = qpos[:, adr[k]].copy()
-        q["neck_yaw_joint"] = np.clip(q["neck_yaw_joint"] - turn, *lim["neck_yaw_joint"])   # 몸이 돈 만큼 목을 되돌려 얼굴 방향 유지
-        upper = [k for k in names if "neck" in k or "shoulder" in k or "elbow" in k]
-        for _ in range(8):                                                    # 팔과 목: 속도 제한 <-> 외피 규칙을 번갈아 적용
-            for k in upper: q[k] = np.clip(limit_speed(q[k], vstep(k)), *lim[k])
-            q = apply_shell_rules(q, limits, scl, arm_head, args.leg_rule)
-            if all(np.abs(np.diff(q[k])).max() <= vstep(k) for k in upper):
-                break
-        xy = qpos[:, :2].copy()
-    seg = {k: np.zeros((T, 3)) for k in [f"{s}_{n}" for s in SIDES for n in ("thigh", "shin", "uarm", "farm")]}
-    footR = {s: np.zeros((T, 3, 3)) for s in SIDES}; footP = np.zeros((T, 2, 3))
-    for t in range(T):
-        for k in names: qpos[t, adr[k]] = q[k][t]
-        qpos[t, :3] = [*xy[t], 0 if args.no_foot_lock else qpos[t, 2]]
-        data.qpos[:] = qpos[t]; mj.mj_kinematics(model, data)
-        z = min((data.geom_xpos[g] + (corners * model.geom_size[g]) @ data.geom_xmat[g].reshape(3, 3).T)[:, 2].min() for g in feet)
-        if args.no_foot_lock:
-            qpos[t, 2] = lift[t] - z
-        X = lambda b: data.xmat[model.body(b).id].reshape(3, 3)
-        for i, s in enumerate(SIDES):
-            seg[f"{s}_thigh"][t] = -X(f"{s}_hip_pitch_link")[:, 2]; seg[f"{s}_shin"][t] = -X(f"{s}_knee_link")[:, 2]
-            seg[f"{s}_uarm"][t] = X("torso_link").T @ -X(f"{s}_shoulder_roll_link")[:, 2]
-            seg[f"{s}_farm"][t] = X("torso_link").T @ -X(f"{s}_elbow_link")[:, 2]
-            footR[s][t] = X(f"{s}_ankle_roll_link"); footP[t, i] = data.site(f"{s}_foot").xpos
-    # ---- 측정
-    rep = dict(frames=T, joints={}, segments_deg={}, shell_violation_frames_before=before)
-    rep["shell_violation_frames_after"] = sum(bool(checker.check_pose({k: float(q[k][t]) for k in names}, limits)) for t in range(T))
-    for k, v in dem.items():
-        lo, hi = lim[k]; over = np.maximum(np.maximum(lo - v, v - hi), 0)
-        amp = lambda a: float(np.degrees(np.percentile(a, 95) - np.percentile(a, 5)))
-        corr = float(np.corrcoef(v, q[k])[0, 1]) if q[k].std() > 1e-6 else 0.0
-        rep["joints"][k] = dict(want=[float(np.degrees(v.min())), float(np.degrees(v.max()))], limit=np.degrees([lo, hi]).round(2).tolist(),
-                                clipped_pct=float((over > 1e-6).mean() * 100), over_max=float(np.degrees(over.max())),
-                                amp_human=amp(v), amp_robot=amp(q[k]), corr=corr)
-    for s in SIDES:
-        S = "Left" if s == "left" else "Right"
-        u, f = arm_targets(P, Rroot, s)
-        for n, tgt in (("thigh", -R[S + "Leg"][..., 2]), ("shin", -R[S + "Shin"][..., 2]), ("uarm", u), ("farm", f)):
-            e = angle_between(seg[f"{s}_{n}"], tgt); rep["segments_deg"][f"{s}_{n}"] = [float(e.mean()), float(e.max())]
-        e = angle_between(footR[s][..., 2], R[S + "Foot"][..., 2]); rep["segments_deg"][f"{s}_foot_tilt"] = [float(e.mean()), float(e.max())]
-    rel = Rot.from_matrix(T_(R["Hips"]) @ R["Chest"]).magnitude(); rep["waist_bend_deg"] = [float(np.degrees(rel.mean())), float(np.degrees(rel.max()))]
-    rep["head_roll_max_deg"] = float(np.degrees(np.abs(nd["_lost_roll"]).max()))
-    vel = np.abs(np.diff(np.stack([q[k] for k in names], 1), axis=0)) * args.fps
-    rep["over_speed"] = {k: float(vel[:, i].max()) for i, k in enumerate(names) if vel[:, i].max() > env_speed(k) * args.speed * 1.001}
-    con = np.load(path)["foot_contacts"]; con = (con[0] if con.ndim == 3 else con) > 0.5
-    con = np.stack([con[:, :2].all(1), con[:, 2:].all(1)], 1)
-    v = np.linalg.norm(np.diff(footP[..., :2], axis=0), axis=-1) * args.fps; c = con[1:] & con[:-1]
-    rep["foot_slip_mps"] = float(v[c].mean()) if c.any() else 0.0
-    hf = np.stack([P["LeftFoot"], P["RightFoot"]], 1); vh = np.linalg.norm(np.diff(hf[..., :2], axis=0), axis=-1) * args.fps
-    rep["human_foot_slip_mps"] = float(vh[c].mean()) if c.any() else 0.0
-    rep["root_speed_mps"] = float(np.linalg.norm(np.diff(xy, axis=0), axis=1).mean() * args.fps)
-    return qpos, rep
+# 6. KOBI 모델과 자세 계산 -----------------------------------------------------
+
+class KobiModel(NamedTuple):
+    """변환에 필요한 MuJoCo 모델, 개별 관절 범위(rad), 외피 규칙을 묶는다."""
+
+    mj: ModuleType
+    model: object
+    names: list[str]
+    joint_limits: dict
+    shell: ModuleType
+    checker: ModuleType
+    arm_head: ModuleType
+    rules: dict
+
+
+def _initial_angles(P, R, Rroot, joint_limits, tick):
+    """다리와 목은 목표 각도를 범위 안으로 자르고, 팔은 범위 안에서 최적화한다."""
+    demand = {}
+    for side in SIDES:
+        for joint, values in leg_demand(R, Rroot, side).items():
+            demand[f"{side}_{joint}_joint"] = values
+
+    neck = neck_demand(R, Rroot)
+    demand["neck_yaw_joint"] = neck["neck_yaw"]
+    demand["neck_pitch_joint"] = neck["neck_pitch"]
+    q = {name: np.clip(values, *joint_limits[name]) for name, values in demand.items()}
+
+    for side in SIDES:
+        joints = ("shoulder_pitch", "shoulder_roll", "elbow")
+        names = [f"{side}_{joint}_joint" for joint in joints]
+        bounds = [joint_limits[name] for name in names]
+        upper_arm, forearm = arm_targets(P, Rroot, side)
+        angles = fit_arm(upper_arm, forearm, side, bounds, tick)
+        for i, name in enumerate(names):
+            q[name] = angles[:, i].copy()
+
+    return q, demand, neck["_lost_roll"]
+
+
+def _body_rotation(model, data, name):
+    """MuJoCo가 한 줄에 저장한 링크의 전역 회전을 3×3 행렬로 읽는다."""
+    return data.xmat[model.body(name).id].reshape(3, 3)
+
+
+def _set_joint_angles(qpos, q, addresses):
+    for name, column in addresses.items():
+        qpos[:, column] = q[name]
+
+
+def _align_ankles(robot, qpos, q, R, data):
+    """고관절과 무릎 보정 후 실제 정강이 방향을 기준으로 발목 각도를 다시 구한다."""
+    for t, frame in enumerate(qpos):
+        data.qpos[:] = frame
+        robot.mj.mj_kinematics(robot.model, data)
+
+        for side in SIDES:
+            shin = _body_rotation(robot.model, data, f"{side}_knee_link")
+            foot = R[side.capitalize() + "Foot"][t]
+            pitch, roll, _ = euler(shin.T @ foot, "YXZ")
+            if side == "right":
+                roll = -roll
+
+            for joint, angle in (("ankle_pitch", pitch), ("ankle_roll", roll)):
+                name = f"{side}_{joint}_joint"
+                q[name][t] = np.clip(angle, *robot.joint_limits[name])
+
+    # 발목을 다시 계산했으므로 무릎 각도에 따른 발목 pitch 상한도 재적용한다.
+    for side in SIDES:
+        _, _, pitch_deg = _clip_leg_deg(q, side, robot.rules, robot.shell)
+        q[f"{side}_ankle_pitch_joint"] = np.radians(pitch_deg)
+
+
+def _place_root(robot, qpos, P, args, data):
+    """골반의 수평 이동을 축소하고 가장 낮은 발 모서리를 기준으로 높이를 맞춘다."""
+    scale = args.scale or KOBI_LEG / HUMAN_LEG
+    hips = P["Hips"]
+    qpos[:, :2] = (hips[:, :2] - hips[0, :2]) * scale
+
+    # 양발의 발목과 발끝이 모두 들린 경우에만 점프 높이를 반영한다.
+    lowest = np.min([
+        P["LeftFoot"][:, 2] - REST_ANKLE_H,
+        P["RightFoot"][:, 2] - REST_ANKLE_H,
+        P["LeftToeBase"][:, 2] - REST_TOE_H,
+        P["RightToeBase"][:, 2] - REST_TOE_H,
+    ], axis=0)
+    lift = np.maximum(lowest - args.lift_margin, 0) * scale
+
+    model = robot.model
+    corners = np.array(list(product((-1, 1), repeat=3)), float)
+    foot_boxes = {
+        i: corners * model.geom_size[i]
+        for i in range(model.ngeom)
+        if model.geom_type[i] == robot.mj.mjtGeom.mjGEOM_BOX
+        and "ankle_roll" in model.body(model.geom_bodyid[i]).name
+    }
+    for t, frame in enumerate(qpos):
+        frame[2] = 0
+        data.qpos[:] = frame
+        robot.mj.mj_kinematics(model, data)
+        heights = []
+        for geom, local_corners in foot_boxes.items():
+            rotation = data.geom_xmat[geom].reshape(3, 3)
+            world_corners = data.geom_xpos[geom] + local_corners @ rotation.T
+            heights.append(world_corners[:, 2].min())
+        frame[2] = lift[t] - min(heights)
 
 
 def env_speed(k):
-    """서보 무부하 속도(rad/s) - kobi20/README.md 3절."""
-    return 4.8171 if "hip_roll" in k else 10.7861 if ("shoulder" in k or "elbow" in k) else 6.3879
+    """서보 무부하 속도(rad/s). kobi20/README.md 3절 참고."""
+    if "hip_roll" in k:
+        return 4.8171
+    if "shoulder" in k or "elbow" in k:
+        return 10.7861
+    return 6.3879
+
+
+def _apply_foot_lock(robot, qpos, q, addresses, contacts, args):
+    """하체 접지를 보정한 뒤 목과 팔에 속도 제한과 외피 규칙을 번갈아 적용한다."""
+    # 관절별 최대 변화량은 한 프레임 기준(rad)이다.
+    step = {name: env_speed(name) * args.speed / args.fps for name in robot.names}
+    leg_steps = np.array([step[f"{side}_{joint}_joint"] for side in SIDES for joint in LEG])
+    qpos, turn = lock_feet(
+        robot.mj, robot.model, qpos, contacts, robot.rules, robot.joint_limits, leg_steps
+    )
+    for name, column in addresses.items():
+        q[name] = qpos[:, column].copy()
+
+    # 접지 보정으로 몸이 더 돌아간 만큼 목을 되돌려 얼굴 방향을 유지한다.
+    neck = "neck_yaw_joint"
+    q[neck] = np.clip(q[neck] - turn, *robot.joint_limits[neck])
+    upper_body = [
+        name for name in robot.names
+        if "neck" in name or "shoulder" in name or "elbow" in name
+    ]
+    for _ in range(8):
+        for name in upper_body:
+            smoothed = limit_speed(q[name], step[name])
+            q[name] = np.clip(smoothed, *robot.joint_limits[name])
+        apply_shell_rules(q, robot.rules, robot.shell, robot.arm_head, args.leg_rule)
+        if all(np.abs(np.diff(q[name])).max() <= step[name] for name in upper_body):
+            break
+
+    _set_joint_angles(qpos, q, addresses)
+    return qpos
+
+
+# 7. 변환 결과 측정 -----------------------------------------------------------
+
+def _count_violations(robot, q):
+    """한 프레임에서 여러 규칙을 위반해도 한 번만 센다."""
+    count = 0
+    for t in range(len(q[robot.names[0]])):
+        pose = {name: float(q[name][t]) for name in robot.names}
+        if robot.checker.check_pose(pose, robot.rules):
+            count += 1
+    return count
+
+
+def _joint_metrics(target, actual, bounds):
+    """범위를 벗어난 목표 각도, 동작 폭, 보정 전후 상관계수를 계산한다."""
+    lower, upper = bounds
+    excess = np.maximum(np.maximum(lower - target, target - upper), 0)
+
+    def amplitude(angles):
+        return float(np.degrees(np.percentile(angles, 95) - np.percentile(angles, 5)))
+
+    correlation = float(np.corrcoef(target, actual)[0, 1]) if actual.std() > 1e-6 else 0.0
+    return dict(
+        want=[float(np.degrees(target.min())), float(np.degrees(target.max()))],
+        limit=np.degrees([lower, upper]).round(2).tolist(),
+        clipped_pct=float((excess > 1e-6).mean() * 100),
+        over_max=float(np.degrees(excess.max())),
+        amp_human=amplitude(target),
+        amp_robot=amplitude(actual),
+        corr=correlation,
+    )
+
+
+def _measure_pose(robot, qpos, data):
+    """최종 자세에서 팔다리 방향, 발의 위쪽 방향, 발바닥 기준점 위치를 읽는다."""
+    model = robot.model
+    segments = ("thigh", "shin", "uarm", "farm", "foot_tilt")
+    directions = {
+        f"{side}_{segment}": np.zeros((len(qpos), 3))
+        for side in SIDES for segment in segments
+    }
+    feet = np.zeros((len(qpos), 2, 3))
+
+    def z_axis(side, link):
+        return _body_rotation(model, data, f"{side}_{link}_link")[:, 2]
+
+    for t, frame in enumerate(qpos):
+        data.qpos[:] = frame
+        robot.mj.mj_kinematics(model, data)
+        world_to_torso = _body_rotation(model, data, "torso_link").T
+        for i, side in enumerate(SIDES):
+            # 다리는 월드 기준, 팔은 몸통 기준으로 사람의 방향과 비교한다.
+            directions[f"{side}_thigh"][t] = -z_axis(side, "hip_pitch")
+            directions[f"{side}_shin"][t] = -z_axis(side, "knee")
+            directions[f"{side}_uarm"][t] = world_to_torso @ -z_axis(side, "shoulder_roll")
+            directions[f"{side}_farm"][t] = world_to_torso @ -z_axis(side, "elbow")
+            directions[f"{side}_foot_tilt"][t] = z_axis(side, "ankle_roll")
+            feet[t, i] = data.site(f"{side}_foot").xpos
+
+    return directions, feet
+
+
+def _segment_errors(directions, P, R, Rroot):
+    """부위별 방향 오차의 평균과 최댓값(°)을 구한다."""
+    errors = {}
+    for side in SIDES:
+        prefix = side.capitalize()
+        upper_arm, forearm = arm_targets(P, Rroot, side)
+        targets = {
+            "thigh": -R[prefix + "Leg"][..., 2],
+            "shin": -R[prefix + "Shin"][..., 2],
+            "uarm": upper_arm,
+            "farm": forearm,
+            "foot_tilt": R[prefix + "Foot"][..., 2],
+        }
+        for segment, target in targets.items():
+            key = f"{side}_{segment}"
+            angle = angle_between(directions[key], target)
+            errors[key] = [float(angle.mean()), float(angle.max())]
+    return errors
+
+
+def _speed_metrics(robot, q, xy, feet, P, contacts, args):
+    """속도 제한을 초과한 관절과 접지 중 발의 수평 속도(m/s)를 측정한다."""
+    angles = np.stack([q[name] for name in robot.names], axis=1)
+    speeds = np.abs(np.diff(angles, axis=0)) * args.fps
+    over_speed = {}
+    for i, name in enumerate(robot.names):
+        peak = speeds[:, i].max()
+        if peak > env_speed(name) * args.speed * 1.001:
+            over_speed[name] = float(peak)
+
+    # 각 발의 뒤꿈치와 발끝이 모두 닿은 두 연속 프레임에서만 미끄러짐을 잰다.
+    contact = contacts.reshape(len(feet), 2, 2) > 0.5  # 프레임, 좌우, 뒤꿈치/발끝
+    planted = contact.all(axis=2)
+    consecutive = planted[1:] & planted[:-1]
+
+    def mean_slip(positions):
+        delta = np.diff(positions[..., :2], axis=0)
+        speed = np.linalg.norm(delta, axis=-1) * args.fps
+        return float(speed[consecutive].mean()) if consecutive.any() else 0.0
+
+    human_feet = np.stack([P["LeftFoot"], P["RightFoot"]], axis=1)
+    root_steps = np.linalg.norm(np.diff(xy, axis=0), axis=1)
+    return dict(
+        over_speed=over_speed,
+        foot_slip_mps=mean_slip(feet),
+        human_foot_slip_mps=mean_slip(human_feet),
+        root_speed_mps=float(root_steps.mean() * args.fps),
+    )
+
+
+# 8. 모션 한 개의 변환 순서 ---------------------------------------------------
+
+def process(path, args, env, tick):
+    """사람 모션 한 개를 KOBI의 qpos (T, 27)와 측정 보고서로 변환한다."""
+    robot = KobiModel(*env)
+    model = robot.model
+    data = robot.mj.MjData(model)
+    P, R = load_motion(path)
+    contacts = _load_contacts(path, len(P["Hips"]))
+
+    # 1. 몸통을 기준으로 각 관절의 목표 자세를 구하고 외피 규칙을 적용한다.
+    Rroot = root_rotation(R, P, args.root)
+    q, demand, lost_roll = _initial_angles(P, R, Rroot, robot.joint_limits, tick)
+    before = _count_violations(robot, q)
+    apply_shell_rules(q, robot.rules, robot.shell, robot.arm_head, args.leg_rule)
+
+    # 2. qpos는 몸 위치 3개, 쿼터니언 4개, 관절각 20개 순서다.
+    qpos = np.zeros((len(Rroot), model.nq))
+    addresses = {name: model.jnt_qposadr[model.joint(name).id] for name in robot.names}
+    for t, rotation in enumerate(Rroot):
+        # SciPy의 (x, y, z, w)를 MuJoCo의 (w, x, y, z)로 바꾼다.
+        qpos[t, 3:7] = Rot.from_matrix(rotation).as_quat()[[3, 0, 1, 2]]
+    _set_joint_angles(qpos, q, addresses)
+
+    # 3. 보정된 다리에 발목을 맞춘 후, 발바닥 높이를 기준으로 몸을 배치한다.
+    _align_ankles(robot, qpos, q, R, data)
+    _set_joint_angles(qpos, q, addresses)
+    _place_root(robot, qpos, P, args, data)
+    if not args.no_foot_lock:
+        qpos = _apply_foot_lock(robot, qpos, q, addresses, contacts, args)
+
+    # 4. 최종 자세를 사람의 목표 자세와 비교한다.
+    directions, feet = _measure_pose(robot, qpos, data)
+    waist = Rot.from_matrix(T_(R["Hips"]) @ R["Chest"]).magnitude()
+    report = dict(
+        frames=len(qpos),
+        joints={
+            name: _joint_metrics(target, q[name], robot.joint_limits[name])
+            for name, target in demand.items()
+        },
+        segments_deg=_segment_errors(directions, P, R, Rroot),
+        shell_violation_frames_before=before,
+        shell_violation_frames_after=_count_violations(robot, q),
+        waist_bend_deg=[float(np.degrees(waist.mean())), float(np.degrees(waist.max()))],
+        head_roll_max_deg=float(np.degrees(np.abs(lost_roll).max())),
+    )
+    report.update(_speed_metrics(robot, q, qpos[:, :2], feet, P, contacts, args))
+    return qpos, report
+
+
+# 9. 명령행 실행과 파일 저장 --------------------------------------------------
+
+def _parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("motions", nargs="+")
+    parser.add_argument("--kobi", required=True, help="kobi-robot 저장소 폴더")
+    parser.add_argument("--out", default="result")
+    parser.add_argument("--fps", type=float, default=30.0)
+    parser.add_argument(
+        "--root", choices=("torso", "hips", "half", "chest"), default="torso",
+        help="로봇 몸통을 사람의 어디에 맞출지",
+    )
+    parser.add_argument(
+        "--leg-rule", choices=("roll", "yaw"), default="roll",
+        help="다리 외피 규칙을 맞출 때 우선할 것",
+    )
+    parser.add_argument("--no-foot-lock", action="store_true", help="디딘 발 고정을 끔(비교용)")
+    parser.add_argument("--speed", type=float, default=0.8, help="서보 무부하 속도의 몇 배까지 쓸지")
+    parser.add_argument("--scale", type=float, default=0.0, help="이동 거리 비율(0이면 다리 길이 비율)")
+    parser.add_argument(
+        "--lift-margin", type=float, default=0.03,
+        help="이 높이(m, 사람 기준) 아래는 바닥에 닿은 것으로 봄",
+    )
+    return parser.parse_args()
+
+
+def _load_robot(repository):
+    import mujoco as mj
+
+    kobi = Path(repository) / "kobi20"
+    sys.path.insert(0, str(kobi / "shell_rules"))
+    import shell_coupled_limits as shell
+    import shell_coupled_checker as checker
+    import shell_arm_head as arm_head
+
+    rules = checker.load_limits(kobi / "shell_rules/shell_coupled_limits_v8.json")
+    model = mj.MjModel.from_xml_path(str(kobi / "mujoco/scene_kobi20_v8.xml"))
+    names = [
+        model.joint(i).name
+        for i in range(model.njnt)
+        if model.jnt_type[i] == mj.mjtJoint.mjJNT_HINGE
+    ]
+
+    # MJCF 각도의 반올림 오차로 경계에서 규칙을 위반하지 않도록 0.01° 여유를 둔다.
+    margin = np.radians(0.01)
+    joint_limits = {}
+    for name in names:
+        lower, upper = model.joint(name).range
+        joint_limits[name] = (lower + margin, upper - margin)
+    return KobiModel(mj, model, names, joint_limits, shell, checker, arm_head, rules)
+
+
+def _progress_callback(paths):
+    """팔 최적화가 한 프레임 끝날 때마다 진행 상황을 갱신한다."""
+    total = 0
+    for path in paths:
+        with np.load(path) as motion:
+            total += 2 * motion["posed_joints"].shape[-3]  # 왼팔과 오른팔
+    completed = 0
+    start = time.time()
+
+    def tick():
+        nonlocal completed
+        completed += 1
+        if completed % 20 == 0 or completed == total:
+            fraction = completed / total
+            remaining = (time.time() - start) * (1 - fraction) / fraction
+            bar = "#" * int(30 * fraction)
+            print(
+                f"\r[{bar:<30}] {completed}/{total}  남은 시간 {remaining:4.0f}초",
+                end="", file=sys.stderr, flush=True,
+            )
+
+    return tick
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("motions", nargs="+"); ap.add_argument("--kobi", required=True, help="kobi-robot 저장소 폴더")
-    ap.add_argument("--out", default="result"); ap.add_argument("--fps", type=float, default=30.0)
-    ap.add_argument("--root", choices=("torso", "hips", "half", "chest"), default="torso", help="로봇 몸통을 사람의 어디에 맞출지")
-    ap.add_argument("--leg-rule", choices=("roll", "yaw"), default="roll", help="다리 외피 규칙을 맞출 때 우선할 것")
-    ap.add_argument("--no-foot-lock", action="store_true", help="디딘 발 고정을 끔(비교용)")
-    ap.add_argument("--speed", type=float, default=0.8, help="서보 무부하 속도의 몇 배까지 쓸지")
-    ap.add_argument("--scale", type=float, default=0.0, help="이동 거리 비율(0이면 다리 길이 비율)")
-    ap.add_argument("--lift-margin", type=float, default=0.03, help="이 높이(m, 사람 기준) 아래는 바닥에 닿은 것으로 봄")
-    args = ap.parse_args()
-    import mujoco as mj
-    kobi = Path(args.kobi) / "kobi20"; sys.path.insert(0, str(kobi / "shell_rules"))
-    import shell_coupled_limits as scl, shell_coupled_checker as checker, shell_arm_head as arm_head
-    limits = checker.load_limits(kobi / "shell_rules/shell_coupled_limits_v8.json")
-    model = mj.MjModel.from_xml_path(str(kobi / "mujoco/scene_kobi20_v8.xml"))
-    names = [model.joint(i).name for i in range(model.njnt) if model.jnt_type[i] == mj.mjtJoint.mjJNT_HINGE]
-    eps = np.radians(0.01)                                                    # MJCF 반올림(60.0001도) 때문에 규칙에 걸리지 않게 조금 안쪽
-    lim = {k: (model.joint(k).range[0] + eps, model.joint(k).range[1] - eps) for k in names}
-    env = (mj, model, names, lim, scl, checker, arm_head, limits)
-    global vstep
-    vstep = lambda k: env_speed(k) * args.speed / args.fps                    # 한 프레임에 움직여도 되는 최대 각도(rad)
-    out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
-    total = 2 * sum(np.load(p)["posed_joints"].shape[-3] for p in args.motions); state = [0]; t0 = time.time()
+    args = _parse_args()
+    robot = _load_robot(args.kobi)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
 
-    def tick():                                                               # 한 줄 진행 막대
-        state[0] += 1
-        if state[0] % 20 == 0 or state[0] == total:
-            f = state[0] / total; left = (time.time() - t0) * (1 - f) / f
-            print(f"\r[{'#' * int(30 * f):<30}] {state[0]}/{total}  남은 시간 {left:4.0f}초", end="", file=sys.stderr, flush=True)
+    tick = _progress_callback(args.motions)
     report = {}
-    for p in map(Path, args.motions):
-        name = p.parent.name if p.stem == "motion" else p.stem
-        qpos, report[name] = process(p, args, env, tick)
-        np.savez(out / f"{name}_qpos.npz", qpos=qpos, fps=args.fps, joint_names=names)
+    for path in map(Path, args.motions):
+        name = path.parent.name if path.stem == "motion" else path.stem
+        qpos, report[name] = process(path, args, robot, tick)
+        np.savez(out / f"{name}_qpos.npz", qpos=qpos, fps=args.fps, joint_names=robot.names)
+
     print(file=sys.stderr)
     (out / "report.json").write_text(json.dumps(report, indent=1, ensure_ascii=False))
 

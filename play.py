@@ -24,9 +24,21 @@ model = spec.compile(); data = mj.MjData(model)
 if not a.video:                                                 # 창으로 재생 (운동학만, 물리 없음)
     import mujoco.viewer
     with mujoco.viewer.launch_passive(model, data) as v:
-        t = 0
+        start = time.perf_counter()
+        frame = 0
         while v.is_running():
-            data.qpos[:] = qpos[t % len(qpos)]; mj.mj_forward(model, data); v.sync(); time.sleep(1 / fps); t += 1
+            # 한 프레임 이상 밀리면 경과 시간에 맞는 자세부터 재생한다.
+            elapsed = time.perf_counter() - start
+            frame = max(frame, int(elapsed * fps))
+            data.qpos[:] = qpos[frame % len(qpos)]
+            mj.mj_forward(model, data)
+            v.sync()
+
+            # 시작 시각을 기준으로 예약해 계산 및 화면 갱신 시간이 누적되지 않게 한다.
+            frame += 1
+            remaining = start + frame / fps - time.perf_counter()
+            if remaining > 0:
+                time.sleep(remaining)
     sys.exit()
 
 W, H = 960, 540
